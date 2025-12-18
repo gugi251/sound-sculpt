@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Synth Sculpt</title>
+
+  <style>
+    html, body { margin: 0; height: 100%; background: #0b0b0b; overflow: hidden; }
+    #hud{
+      position: fixed; top: 12px; left: 12px; right: 12px;
+      max-width: 1160px;
+      color: #fff; font: 14px system-ui, sans-serif;
+      background: rgba(0,0,0,0.55);
+      padding: 12px 14px; border-radius: 12px;
+      z-index: 10;
+      user-select: none;
+    }
+    #startBtn{
+      width: 100%;
+      margin-top: 10px;
+      border: 0; border-radius: 10px;
+      padding: 10px 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .row{ margin-top: 8px; opacity: 0.95; line-height: 1.35; }
+    .small{ font-size: 12px; opacity: 0.9; }
+    kbd{ background: rgba(255,255,255,0.14); padding: 2px 6px; border-radius: 6px; }
+    #canvas { display:block; width:100%; height:100%; }
+
+    /* Floating region label near cursor */
+    #cursorLabel{
+      position: fixed;
+      z-index: 20;
+      pointer-events: none;
+      display: none;
+      transform: translate(14px, 14px);
+      padding: 6px 8px;
+      border-radius: 10px;
+      background: rgba(0,0,0,0.65);
+      color: #fff;
+      font: 12px system-ui, sans-serif;
+      border: 1px solid rgba(255,255,255,0.12);
+      white-space: nowrap;
+      backdrop-filter: blur(4px);
+    }
+    #cursorLabel .tag{
+      display:inline-block;
+      width: 8px; height: 8px;
+      border-radius: 999px;
+      margin-right: 8px;
+      vertical-align: middle;
+      background: #fff;
+    }
+  </style>
+
+  <script src="https://cdn.jsdelivr.net/npm/tone@14.8.49/build/Tone.js"></script>
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.160.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+
+<body>
+  <div id="hud">
+    <div id="status">Not started</div>
+    <button id="startBtn">Start (Audio + 3D)</button>
+
+    <div class="row small">
+      Left drag on sphere = sculpt (drag up = pull out, drag down = push in)
+      • wheel = pitch
+      • right drag = rotate view
+      • <kbd>Space</kbd> Hold on/off
+      • <kbd>X</kbd> reset
+    </div>
+
+    <div class="row small" id="readout">
+      sound=off | Hold=off | pitch=0st | region=— | pull=0.00 | rev=0.20 | cho=0.25 | del=0.10 | brt=0.55 | level=0.00
+    </div>
+
+    <div class="row small">
+      Regions: Top = Reverb • Bottom = Chorus • Left = Delay • Right = Brightness
+    </div>
+  </div>
+
+  <div id="cursorLabel"><span class="tag"></span><span id="cursorText">—</span></div>
+
+  <canvas id="canvas"></canvas>
+
+  <script type="module">
+    import * as THREE from "three";
+
+    // ---------- UI ----------
+    const statusEl = document.getElementById("status");
+    const startBtn = document.getElementById("startBtn");
+    const readoutEl = document.getElementById("readout");
+    const canvas = document.getElementById("canvas");
+
+    const cursorLabel = document.getElementById("cursorLabel");
+    const cursorText = document.getElementById("cursorText");
+    const cursorDot = cursorLabel.querySelector(".tag");
+
+    // ---------- Three.js ----------
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x0b0b0b);
+
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 100);
+
+    // orbit state
+    let camYaw = 0.65;
+    let camPitch = 0.30;
+    let camDist = 3.0;
+
+    // Lights
+    scene.add(new THREE.AmbientLight(0xffffff, 0.45));
+
+    // Moving light follows camera
+    const dirLight = new THREE.DirectionalLight(0xffffff, 0.95);
+    scene.add(dirLight);
+    scene.add(dirLight.target);
+
+    function updateLightWithCamera() {
+      dirLight.position.copy(camera.position);
+      dirLight.target.position.set(0, 0, 0);
+    }
+
+    function updateCamera() {
+      const x = Math.cos(camPitch) * Math.sin(camYaw) * camDist;
+      const y = Math.sin(camPitch) * camDist;
+      const z = Math.cos(camPitch) * Math.cos(camYaw) * camDist;
+      camera.position.set(x, y, z);
+      camera.lookAt(0, 0, 0);
+      updateLightWithCamera();
+    }
+
+    const grid = new THREE.GridHelper(8, 18, 0x222222, 0x141414);
+    grid.position.y = -1.05;
+    scene.add(grid);
+
+    // Sphere (indexed geometry)
+    const RADIUS = 0.78;
+    const DETAIL = 4;
+    const geo = new THREE.IcosahedronGeometry(RADIUS, DETAIL);
+    geo.computeVertexNormals();
+
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0xdddddd,
+      metalness: 0.08,
+      roughness: 0.38,
+      emissive: 0x000000,
+      emissiveIntensity: 0.0
+    });
+
+    const sphere = new THREE.Mesh(geo, mat);
+    scene.add(sphere);
+
+    const posAttr = geo.attributes.position;
+    const normAttr = geo.attributes.normal;
+
+    // base positions + base normals (normal-only displacement)
+    const basePos = new Float32Array(posAttr.array.length);
+    basePos.set(posAttr.array);
+
+    const baseNorm = new Float32Array(normAttr.array.length);
+    baseNorm.set(normAttr.array);
+
+    // offsets along base normals
+    const offset = new Float32Array(posAttr.count);
+    const offsetTarget = new Float32Array(posAttr.count);
+
+    // adjacency for smoothing
+    const neighbors = buildNeighbors(geo);
+
+    // ---------- Grab marker ----------
+    const markerMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0.85,
+      depthTest: false
+    });
+    const markerGeo = new THREE.RingGeometry(0.10, 0.14, 64);
+    const grabMarker = new THREE.Mesh(markerGeo, markerMat);
+    grabMarker.visible = false;
+    sphere.add(grabMarker);
+
+    // ---------- Interaction ----------
+    const raycaster = new THREE.Raycaster();
+    const ndc = new THREE.Vector2();
+
+    let leftDown = false;
+    let rightDown = false;
+    let lastX = 0, lastY = 0;
+
+    // grab state
+    let grabbed = false;
+    let grabbedRegion = "—";
+    let grabbedPull = 0.0;
+    let grabStartHitLocal = new THREE.Vector3();
+    let grabNormalLocal = new THREE.Vector3();
+    let grabStartClientY = 0;
+    let grabbedVerts = []; // {i, w, base}
+
+    // brush + deformation
+    let brushRadius = 0.55;
+    let brushStrength = 0.95;
+    const MAX_OFFSET = 0.32;
+
+    // pull scaling: screen drag -> local pull
+    const PULL_PER_SCREEN = 0.75;
+
+    // smoothing
+    const SMOOTH_PASSES = 2;
+    const SMOOTH_ALPHA = 0.35;
+
+    // ---------- Tone.js ----------
+    let audioReady = false;
+
+    let poly, inputGate, filter, chorus, delay, reverb, panner, outGain;
+    let transposeSemis = 0;
+
+    // “Hold” mode
+    let hold = false;
+
+    // sound on/off state (separate from hold)
+    let soundOn = false;
+
+    // FX params (latched)
+    let reverbWet = 0.20;
+    let chorusAmt = 0.25;
+    let delayAmt  = 0.10;
+    let brightAmt = 0.55;
+
+    // base values captured at grab start (for latching edits)
+    let baseReverbWet = reverbWet;
+    let baseChorusAmt = chorusAmt;
+    let baseDelayAmt  = delayAmt;
+    let baseBrightAmt = brightAmt;
+
+    // dynamics from pull magnitude
+    let level01 = 0.0;
+
+    const chordDegrees = [0, 7, 12, 16];
+    let chordRootMidi = 57;
+
+    async function initAudio() {
+      await Tone.start();
+
+      poly = new Tone.PolySynth(Tone.Synth, {
+        maxPolyphony: 8,
+        options: {
+          oscillator: { type: "sine" },
+          envelope: { attack: 0.25, decay: 0.2, sustain: 0.95, release: 1.6 }
+        }
+      });
+
+      // Hard gate prevents FX “breathing” when off
+      inputGate = new Tone.Gain(0.0);
+
+      filter = new Tone.Filter({ type: "lowpass", frequency: 2800, Q: 0.7 });
+
+      chorus = new Tone.Chorus({
+        frequency: 0.9,
+        delayTime: 3.5,
+        depth: 0.35,
+        spread: 180,
+        wet: 0.25
+      }).start();
+
+      delay = new Tone.FeedbackDelay({
+        delayTime: "8n",
+        feedback: 0.18,
+        wet: 0.10
+      });
+
+      reverb = new Tone.Reverb({
+        decay: 4.8,
+        preDelay: 0.02,
+        wet: 0.20
+      });
+      await reverb.generate();
+
+      panner = new Tone.Panner(0);
+      outGain = new Tone.Gain(0.0); // silent by default
+
+      poly.connect(inputGate);
+      inputGate.chain(filter, chorus, delay, reverb, panner, outGain, Tone.Destination);
+
+      audioReady = true;
+      applyAudioParams(true);
+      setSound(false, true);
+    }
+
+    function chordNotesMidi(rootMidi) {
+      return chordDegrees.map(d => rootMidi + d + transposeSemis);
+    }
+
+    function currentChordFreqs() {
+      const mids = chordNotesMidi(chordRootMidi);
+      return mids.map(m => Tone.Frequency(m, "midi").toFrequency());
+    }
+
+    function setSound(on, immediate = false) {
+      if (!audioReady) return;
+
+      const tOn  = immediate ? 0.001 : 0.08;
+      const tOff = immediate ? 0.001 : 0.12;
+
+      if (on && !soundOn) {
+        soundOn = true;
+
+        // restore delay feedback
+        delay.feedback.rampTo(0.18, tOn);
+
+        poly.triggerAttack(currentChordFreqs());
+
+        inputGate.gain.rampTo(1.0, tOn);
+        outGain.gain.rampTo(0.30, tOn);
+
+      } else if (!on && soundOn) {
+        soundOn = false;
+
+        inputGate.gain.rampTo(0.0, tOff);
+        delay.feedback.rampTo(0.0, tOff);
+        outGain.gain.rampTo(0.0, tOff);
+
+        setTimeout(() => {
+          try { poly.releaseAll(); } catch {}
+        }, immediate ? 0 : 90);
+      }
+
+      updateHUD();
+    }
+
+    function applyAudioParams(immediate = false) {
+      if (!audioReady) return;
+      const t = immediate ? 0.001 : 0.08;
+
+      // BRIGHT (more range)
+      const cutoff = lerp(500, 9000, clamp(brightAmt, 0, 1));
+      filter.frequency.rampTo(cutoff, t);
+
+      // CHORUS (stronger)
+      chorus.wet.rampTo(lerp(0.00, 0.85, clamp(chorusAmt, 0, 1)), t);
+      chorus.depth = lerp(0.12, 0.70, clamp(chorusAmt, 0, 1));
+
+      // DELAY (stronger)
+      delay.wet.rampTo(lerp(0.00, 0.60, clamp(delayAmt, 0, 1)), t);
+      delay.feedback.rampTo(lerp(0.10, 0.55, clamp(delayAmt, 0, 1)), t);
+
+      // REVERB (stronger)
+      reverb.wet.rampTo(lerp(0.02, 0.90, clamp(reverbWet, 0, 1)), t);
+      reverb.decay = lerp(2.8, 7.0, clamp(reverbWet, 0, 1));
+
+      // pan based on grab X
+      const pan = grabbed ? clamp(grabStartHitLocal.x / (RADIUS * 0.85), -1, 1) : 0;
+      panner.pan.rampTo(pan * 0.45, t);
+
+      // dynamics: pull magnitude -> gain boost
+      if (soundOn) {
+        const base = 0.24;
+        const boost = 0.38 * level01;
+        outGain.gain.rampTo(clamp(base + boost, 0, 0.75), immediate ? 0.001 : 0.07);
+      }
+    }
+
+    function retuneChord() {
+      if (!audioReady) return;
+      if (!soundOn) { updateHUD(); return; }
+      poly.releaseAll();
+      poly.triggerAttack(currentChordFreqs());
+      updateHUD();
+    }
+
+    // ---------- Regions ----------
+    function regionFromPointLocal(pLocal) {
+      const nx = pLocal.x / RADIUS;
+      const ny = pLocal.y / RADIUS;
+      if (ny > 0.25) return "REVERB";
+      if (ny < -0.25) return "CHORUS";
+      if (nx > 0.25) return "BRIGHT";
+      if (nx < -0.25) return "DELAY";
+      return "CENTER";
+    }
+
+    function regionColor(region) {
+      if (region === "REVERB") return 0x7dd3fc;
+      if (region === "CHORUS") return 0xa7f3d0;
+      if (region === "DELAY")  return 0xfde68a;
+      if (region === "BRIGHT") return 0xfca5a5;
+      return 0xffffff;
+    }
+
+    function regionLabelText(region) {
+      if (region === "REVERB") return "Reverb (top)";
+      if (region === "CHORUS") return "Chorus (bottom)";
+      if (region === "DELAY")  return "Delay (left)";
+      if (region === "BRIGHT") return "Brightness (right)";
+      if (region === "CENTER") return "Center (no FX)";
+      return "—";
+    }
+
+    function showCursorLabel(x, y, region) {
+      cursorLabel.style.left = x + "px";
+      cursorLabel.style.top  = y + "px";
+      cursorLabel.style.display = "block";
+      cursorText.textContent = regionLabelText(region);
+      cursorDot.style.background = "#" + regionColor(region).toString(16).padStart(6, "0");
+    }
+
+    function hideCursorLabel() {
+      cursorLabel.style.display = "none";
+    }
+
+    function setNDC(e) {
+      const rect = canvas.getBoundingClientRect();
+      ndc.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      ndc.y = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
+    }
+
+    function intersectSphere(e) {
+      setNDC(e);
+      raycaster.setFromCamera(ndc, camera);
+      const hit = raycaster.intersectObject(sphere, false)[0];
+      if (!hit) return null;
+
+      const hitLocal = sphere.worldToLocal(hit.point.clone());
+      const nLocal = hitLocal.clone().normalize();
+      return { hitLocal, nLocal };
+    }
+
+    function beginGrab(e) {
+      const res = intersectSphere(e);
+      if (!res) return;
+
+      grabbed = true;
+      grabStartHitLocal.copy(res.hitLocal);
+      grabNormalLocal.copy(res.nLocal);
+      grabStartClientY = e.clientY;
+
+      grabbedRegion = regionFromPointLocal(res.hitLocal);
+      grabbedPull = 0.0;
+      level01 = 0.0;
+
+      // capture current values as bases (so edits latch)
+      baseReverbWet = reverbWet;
+      baseChorusAmt = chorusAmt;
+      baseDelayAmt  = delayAmt;
+      baseBrightAmt = brightAmt;
+
+      showCursorLabel(e.clientX, e.clientY, grabbedRegion);
+
+      setSound(true, false);
+
+      // affected vertices
+      const r = brushRadius;
+      const r2 = r * r;
+      grabbedVerts = [];
+
+      const arr = posAttr.array;
+      for (let i = 0; i < posAttr.count; i++) {
+        const ix = i * 3;
+        const vx = arr[ix], vy = arr[ix+1], vz = arr[ix+2];
+
+        const dx = vx - res.hitLocal.x;
+        const dy = vy - res.hitLocal.y;
+        const dz = vz - res.hitLocal.z;
+        const d2 = dx*dx + dy*dy + dz*dz;
+
+        if (d2 > r2) continue;
+
+        const t = 1.0 - (d2 / r2);
+        const w = t * t * (3 - 2 * t);
+        grabbedVerts.push({ i, w, base: offsetTarget[i] });
+      }
+
+      // marker
+      grabMarker.visible = true;
+      grabMarker.material.color.setHex(regionColor(grabbedRegion));
+
+      const eps = 0.015;
+      const markerPos = grabStartHitLocal.clone().add(grabNormalLocal.clone().multiplyScalar(eps));
+      grabMarker.position.copy(markerPos);
+
+      const zAxis = new THREE.Vector3(0, 0, 1);
+      const q = new THREE.Quaternion().setFromUnitVectors(zAxis, grabNormalLocal);
+      grabMarker.quaternion.copy(q);
+
+      grabMarker.scale.setScalar(brushRadius * 0.95);
+
+      applyVisualFeedback();
+      applyAudioParams(false);
+      updateHUD();
+    }
+
+    function dragGrab(e) {
+      if (!grabbed) return;
+
+      showCursorLabel(e.clientX, e.clientY, grabbedRegion);
+
+      const rect = canvas.getBoundingClientRect();
+      const dy = (e.clientY - grabStartClientY) / Math.max(1, rect.height);
+      const pull = (-dy) * PULL_PER_SCREEN;
+
+      grabbedPull = pull;
+
+      const amt = pull * brushStrength;
+
+      for (const g of grabbedVerts) {
+        const t = g.base + amt * g.w;
+        offsetTarget[g.i] = clamp(t, -MAX_OFFSET, MAX_OFFSET);
+      }
+
+      // dynamics from pull magnitude
+      const mag = Math.min(Math.abs(pull) / 0.25, 1.0);
+      level01 = lerp(level01, mag, 0.25);
+
+      // stronger delta, relative to BASE values (latched)
+      const deltaFx = clamp(pull * 1.25, -0.45, 0.45);
+
+      if (grabbedRegion === "REVERB") {
+        reverbWet = clamp(baseReverbWet + deltaFx, 0, 1);
+      } else if (grabbedRegion === "CHORUS") {
+        chorusAmt = clamp(baseChorusAmt + deltaFx, 0, 1);
+      } else if (grabbedRegion === "DELAY") {
+        delayAmt = clamp(baseDelayAmt + deltaFx, 0, 1);
+      } else if (grabbedRegion === "BRIGHT") {
+        brightAmt = clamp(baseBrightAmt + deltaFx, 0, 1);
+      }
+
+      applyAudioParams(false);
+      applyVisualFeedback();
+      updateHUD();
+    }
+
+    function endGrab() {
+      grabbed = false;
+      grabbedVerts = [];
+      grabbedRegion = "—";
+      grabbedPull = 0.0;
+      level01 = 0.0;
+
+      grabMarker.visible = false;
+      hideCursorLabel();
+
+      applyVisualFeedback();
+      applyAudioParams(false);
+      updateHUD();
+
+      if (!hold) setSound(false, false);
+    }
+
+    // ---------- Deformation update ----------
+    const tmpOffset = new Float32Array(posAttr.count);
+
+    function smoothOffsets() {
+      tmpOffset.set(offsetTarget);
+
+      for (let pass = 0; pass < SMOOTH_PASSES; pass++) {
+        for (let i = 0; i < tmpOffset.length; i++) {
+          const nbs = neighbors[i];
+          if (!nbs || nbs.length === 0) continue;
+
+          let s = 0;
+          for (let k = 0; k < nbs.length; k++) s += tmpOffset[nbs[k]];
+          const avg = s / nbs.length;
+
+          tmpOffset[i] = lerp(tmpOffset[i], avg, SMOOTH_ALPHA);
+        }
+      }
+
+      offsetTarget.set(tmpOffset);
+    }
+
+    function applyOffsets(dt) {
+      const k = 1 - Math.pow(0.001, dt);
+      for (let i = 0; i < offset.length; i++) {
+        offset[i] = lerp(offset[i], offsetTarget[i], k);
+      }
+
+      const arr = posAttr.array;
+      for (let i = 0; i < posAttr.count; i++) {
+        const ix = i * 3;
+
+        const bx = basePos[ix], by = basePos[ix+1], bz = basePos[ix+2];
+        const nx = baseNorm[ix], ny = baseNorm[ix+1], nz = baseNorm[ix+2];
+
+        const d = offset[i];
+        arr[ix]   = bx + nx * d;
+        arr[ix+1] = by + ny * d;
+        arr[ix+2] = bz + nz * d;
+      }
+      posAttr.needsUpdate = true;
+    }
+
+    // ---------- Visual feedback ----------
+    function applyVisualFeedback() {
+      const hue = lerp(0.62, 0.08, clamp(brightAmt, 0, 1));
+      const col = new THREE.Color().setHSL(hue, 0.75, 0.55);
+      mat.color.copy(col);
+
+      const e = lerp(0.05, 0.55, clamp(reverbWet, 0, 1));
+      const emissiveCol = col.clone().multiplyScalar(0.55);
+      mat.emissive.copy(emissiveCol);
+      mat.emissiveIntensity = e;
+
+      sphere.scale.setScalar(grabbed ? 1.01 : 1.0);
+    }
+
+    // ---------- Input ----------
+    canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    canvas.addEventListener("pointerdown", (e) => {
+      lastX = e.clientX; lastY = e.clientY;
+
+      if (e.button === 0) {
+        leftDown = true;
+        canvas.setPointerCapture(e.pointerId);
+        beginGrab(e);
+      }
+      if (e.button === 2) {
+        rightDown = true;
+        canvas.setPointerCapture(e.pointerId);
+      }
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX; lastY = e.clientY;
+
+      if (rightDown) {
+        camYaw += dx * 0.006;
+        camPitch += -dy * 0.006;
+        camPitch = clamp(camPitch, -1.15, 1.15);
+        updateCamera();
+      }
+
+      if (leftDown) {
+        dragGrab(e);
+      }
+    });
+
+    canvas.addEventListener("pointerup", (e) => endPointer(e));
+    canvas.addEventListener("pointercancel", (e) => endPointer(e));
+
+    function endPointer(e) {
+      if (e.button === 0) {
+        leftDown = false;
+        endGrab();
+      }
+      if (e.button === 2) rightDown = false;
+      try { canvas.releasePointerCapture(e.pointerId); } catch {}
+    }
+
+    window.addEventListener("wheel", (e) => {
+      const delta = -e.deltaY;
+      const step = delta > 0 ? 1 : -1;
+      transposeSemis = clamp(transposeSemis + step, -24, 24);
+      retuneChord();
+      updateHUD();
+    }, { passive: true });
+
+    window.addEventListener("keydown", (e) => {
+      if (e.repeat) return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (!audioReady) return;
+
+        hold = !hold;
+        statusEl.textContent = hold ? "Hold ON (sound continues after release)" : "Hold OFF (sound stops on release)";
+        if (!hold && !grabbed) setSound(false, false);
+        updateHUD();
+      }
+
+      if (e.key.toLowerCase() === "x") resetAll();
+    });
+
+    // ---------- Reset ----------
+    function resetAll() {
+      for (let i = 0; i < offset.length; i++) {
+        offset[i] = 0;
+        offsetTarget[i] = 0;
+      }
+
+      reverbWet = 0.20;
+      chorusAmt = 0.25;
+      delayAmt = 0.10;
+      brightAmt = 0.55;
+
+      baseReverbWet = reverbWet;
+      baseChorusAmt = chorusAmt;
+      baseDelayAmt = delayAmt;
+      baseBrightAmt = brightAmt;
+
+      grabbed = false;
+      grabbedVerts = [];
+      grabbedRegion = "—";
+      grabbedPull = 0;
+      level01 = 0.0;
+
+      grabMarker.visible = false;
+      hideCursorLabel();
+
+      if (!hold) setSound(false, true);
+
+      applyAudioParams(true);
+      applyVisualFeedback();
+      updateHUD();
+      statusEl.textContent = "Reset";
+    }
+
+    // ---------- HUD ----------
+    function updateHUD() {
+      readoutEl.textContent =
+        `sound=${soundOn ? "on" : "off"} | Hold=${hold ? "on" : "off"} | pitch=${transposeSemis}st | region=${grabbedRegion} | pull=${grabbedPull.toFixed(2)} | rev=${reverbWet.toFixed(2)} | cho=${chorusAmt.toFixed(2)} | del=${delayAmt.toFixed(2)} | brt=${brightAmt.toFixed(2)} | level=${level01.toFixed(2)}`;
+    }
+
+    // ---------- Resize ----------
+    function resize() {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      renderer.setSize(w, h, false);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    }
+    window.addEventListener("resize", resize);
+
+    // ---------- Loop ----------
+    let last = performance.now();
+    let normalTimer = 0;
+
+    function tick(now) {
+      const dt = Math.min((now - last) / 1000, 0.033);
+      last = now;
+
+      smoothOffsets();
+      applyOffsets(dt);
+
+      normalTimer += dt;
+      if (normalTimer > 0.18) {
+        geo.computeVertexNormals();
+        geo.attributes.normal.needsUpdate = true;
+        normalTimer = 0;
+      }
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(tick);
+    }
+
+    // ---------- Neighbors ----------
+    function buildNeighbors(geometry) {
+      const n = geometry.attributes.position.count;
+      const out = Array.from({ length: n }, () => []);
+      const idx = geometry.index ? geometry.index.array : null;
+      if (!idx) return out;
+
+      for (let i = 0; i < idx.length; i += 3) {
+        const a = idx[i], b = idx[i+1], c = idx[i+2];
+        addEdge(out, a, b);
+        addEdge(out, b, c);
+        addEdge(out, c, a);
+      }
+      for (let i = 0; i < out.length; i++) out[i] = Array.from(new Set(out[i]));
+      return out;
+    }
+    function addEdge(out, a, b) { out[a].push(b); out[b].push(a); }
+
+    // ---------- Helpers ----------
+    function clamp(v, a, b) { return Math.min(Math.max(v, a), b); }
+    function lerp(a, b, t) { return a + (b - a) * t; }
+
+    // ---------- Start ----------
+    async function init() {
+      resize();
+      updateCamera();
+      updateHUD();
+      applyVisualFeedback();
+
+      await initAudio();
+      statusEl.textContent = "Ready. Drag up/down to deform. FX changes latch per region.";
+      requestAnimationFrame(tick);
+    }
+
+    startBtn.addEventListener("click", async () => {
+      startBtn.disabled = true;
+      startBtn.textContent = "Starting…";
+      statusEl.textContent = "Starting audio…";
+      try {
+        await init();
+        startBtn.style.display = "none";
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = "Error: check console.";
+        startBtn.disabled = false;
+        startBtn.textContent = "Start (Audio + 3D)";
+      }
+    });
+  </script>
+</body>
+</html>
